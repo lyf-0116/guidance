@@ -1,5 +1,5 @@
 from json import loads as json_loads
-from typing import Any, Mapping, TypeAlias
+from typing import Any, Mapping, Sequence, TypeAlias
 
 import pydantic
 
@@ -8,6 +8,67 @@ from .._grammar import capture, token_limit, with_temperature
 from ._pydantic import pydantic_to_json_schema
 
 JSONSchema: TypeAlias = bool | Mapping[str, Any]
+
+
+class MissingRequiredFieldError(ValueError):
+    """Raised when a generated object omits a schema-required (possibly nested) field."""
+
+
+def collect_required_paths(schema: Mapping[str, Any], path: str = "$") -> list[str]:
+    """Return JSON-path-like locations of every required field in `schema`.
+
+    The grammar already constrains generation, but a request can still end early
+    (e.g. an upstream EOS) leaving a nested layer unbuilt. Pre-computing the required
+    paths lets the engine verify a completed capture and report the exact missing
+    layer instead of letting an empty object flow downstream.
+    """
+    paths: list[str] = []
+    if not isinstance(schema, Mapping):
+        return paths
+
+    if schema.get("type") == "object":
+        properties = schema.get("properties", {})
+        for field_name in schema.get("required", []):
+            field_path = f"{path}.{field_name}"
+            paths.append(field_path)
+            child = properties.get(field_name)
+            if isinstance(child, Mapping):
+                paths.extend(collect_required_paths(child, field_path))
+    elif schema.get("type") == "array":
+        item_schema = schema.get("items")
+        if isinstance(item_schema, Mapping):
+            paths.extend(collect_required_paths(item_schema, f"{path}[]"))
+    return paths
+
+
+def find_missing_required_paths(instance: Any, required_paths: Sequence[str]) -> list[str]:
+    """Return the pre-computed required paths that are absent from `instance`.
+
+    Array indices are treated as wildcards: every element must satisfy the item
+    schema's required paths.
+    """
+    missing: list[str] = []
+    for required_path in required_paths:
+        if not _path_present(instance, required_path.split(".")[1:]):
+            missing.append(required_path)
+    return missing
+
+
+def _path_present(instance: Any, segments: list[str]) -> bool:
+    if not segments:
+        return True
+    head, *rest = segments
+    if head.endswith("[]"):
+        key = head[:-2]
+        if not isinstance(instance, Mapping) or key not in instance:
+            return False
+        items = instance[key]
+        if not isinstance(items, list):
+            return False
+        return all(_path_present(item, rest) for item in items)
+    if not isinstance(instance, Mapping) or head not in instance:
+        return False
+    return _path_present(instance[head], rest)
 
 
 def json(
@@ -20,6 +81,7 @@ def json(
     whitespace_flexible: bool = False,
     whitespace_pattern: str | None = None,
     lenient: bool = False,
+    validate_required: bool = True,
 ):
     """Generate valid JSON according to the supplied JSON schema or `pydantic` model.
 
@@ -63,6 +125,13 @@ def json(
             - A JSON schema object. This is a JSON schema string which has been passed to ``json.loads()``
             - A subclass of ``pydantic.BaseModel``
             - An instance of ``pydantic.TypeAdapter``
+
+    validate_required : bool
+        When True (the default) and `name` is provided, the generated JSON is checked
+        against the schema's `required` fields after generation. If a required, possibly
+        nested, layer is missing (for example because generation ended early and left an
+        empty object), a `MissingRequiredFieldError` naming the missing path is raised
+        instead of silently returning the incomplete object.
     """
     if schema is False:
         raise ValueError("Unsatisfiable schema: schema is false")
@@ -108,9 +177,15 @@ def json(
             f"Invalid schema type: {type(schema)}. Expected None, a boolean, a JSON schema object, a pydantic model, or a pydantic TypeAdapter."
         )
 
+    required_paths: tuple[str, ...] = ()
+    if validate_required and name is not None and schema is not None:
+        required_paths = tuple(collect_required_paths(schema))
+
     node = JsonNode(
         schema=schema,
         llg_options=llg_options,
+        required_capture=name if required_paths else None,
+        required_paths=required_paths,
     )
 
     VALIDATE = True

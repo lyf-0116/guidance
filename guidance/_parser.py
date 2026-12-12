@@ -1,5 +1,6 @@
 import os
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Generator
 
@@ -45,6 +46,13 @@ class TokenParser:
         self._generator = self._parse()
         self._done = False
         self._has_pending_stop = False
+        self._closed = False
+        # Guarantee the worker thread is released even if a request is abandoned or
+        # fails before `cleanup()` runs (e.g. an exception inside the engine loop).
+        # Without this, every parser leaves a non-daemon thread parked on its work
+        # queue until later garbage collection, which shows up as lingering threads
+        # and memory after concurrent extraction requests finish.
+        self._finalizer = weakref.finalize(self, _shutdown_threadpool, self._threadpool)
 
     def is_accepting(self) -> bool:
         return self.ll_interpreter.is_accepting()
@@ -184,6 +192,26 @@ class TokenParser:
             # Will raise if there is some "bad" stop reason (like hit token limit) OR we're NOT stopped.
             # TODO: raise specific exceptions for reasons such as MaxTokensTotal
             raise TokenParserException(f"Unexpected stop reason: {stop_reason}")
+        self.close()
+
+    def close(self):
+        """Release the background thread pool backing mask computation.
+
+        The thread pool is created per parser (i.e. per extraction request). If it is
+        not shut down explicitly, its worker thread stays alive waiting on the work
+        queue and is only reclaimed later by the interpreter's garbage collection.
+        Under concurrent load this leaves one lingering thread per in-flight request
+        after the results have been returned.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._finalizer.detach()
+        _shutdown_threadpool(self._threadpool)
+
+
+def _shutdown_threadpool(threadpool: ThreadPoolExecutor) -> None:
+    threadpool.shutdown(wait=False)
 
 
 class ByteParserException(Exception):

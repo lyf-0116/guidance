@@ -20,7 +20,14 @@ from ..._schema import (
     StepFeedback,
     TokenUsage,
 )
-from ..._utils import apply_min_p_filter, apply_repetition_penalty, apply_top_k_and_top_p_filter, log_init, softmax
+from ..._utils import (
+    apply_min_p_filter,
+    apply_repetition_penalty,
+    apply_top_k_and_top_p_filter,
+    log_init,
+    safe_utf8_decode,
+    softmax,
+)
 from ._state import EngineState
 from ._tokenizer import Tokenizer
 
@@ -313,7 +320,7 @@ class Engine(ABC):
                         boundary_type = "every_k"
                 if step_stop_strings and not boundary_hit:
                     # Check if the accumulated text ends with any stop string
-                    accumulated_text = bytes(all_text_bytes).decode("utf-8", errors="ignore")
+                    accumulated_text = safe_utf8_decode(bytes(all_text_bytes))
                     for stop_string in step_stop_strings:
                         if accumulated_text.endswith(stop_string):
                             boundary_hit = True
@@ -323,9 +330,9 @@ class Engine(ABC):
 
             if boundary_hit and step_callback is not None:
                 ctx: StepContext = {
-                    "last_step_text": self.tokenizer.decode(step_tokens_buffer).decode("utf-8", errors="ignore"),
+                    "last_step_text": safe_utf8_decode(self.tokenizer.decode(step_tokens_buffer)),
                     "last_step_tokens": list(step_tokens_buffer),
-                    "all_text": bytes(all_text_bytes).decode("utf-8", errors="ignore"),
+                    "all_text": safe_utf8_decode(bytes(all_text_bytes)),
                     "all_tokens": list(all_generated_tokens),
                     "captures": dict(captures_acc),
                     "step_counter": step_counter,
@@ -344,8 +351,6 @@ class Engine(ABC):
                         if boundary_type == "stop_string" and matched_stop_string:
                             # Calculate how many tokens to backtrack based on the matched stop string
                             # We need to find which recent tokens form the stop string
-                            stop_string_bytes = matched_stop_string.encode("utf-8")
-
                             # Search backwards through recent tokens to find which ones form the stop string
                             accumulated_bytes = b""
                             for i in range(len(all_generated_tokens) - 1, -1, -1):
@@ -354,9 +359,11 @@ class Engine(ABC):
                                 accumulated_bytes = token_bytes + accumulated_bytes
                                 backtrack_token_ids.insert(0, token_id)
 
-                                # Check if we've accumulated enough to match the stop string
-                                accumulated_text = accumulated_bytes.decode("utf-8", errors="ignore")
-                                if stop_string_bytes.decode("utf-8", errors="ignore") in accumulated_text:
+                                # Check if we've accumulated enough to match the stop string.
+                                # Buffer a trailing partial multi-byte char instead of dropping
+                                # it, otherwise CJK text makes the match land on the wrong tokens.
+                                accumulated_text = safe_utf8_decode(accumulated_bytes)
+                                if stop_string in accumulated_text:
                                     # We've found all tokens that contribute to the stop string
                                     break
 

@@ -4,6 +4,7 @@ import re
 import textwrap
 import warnings
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import (
@@ -18,6 +19,7 @@ from typing import (
     Union,
     cast,
 )
+from weakref import WeakValueDictionary
 
 from llguidance import LLMatcher
 from pydantic import Base64Bytes
@@ -25,6 +27,7 @@ from typing_extensions import assert_never
 
 from ._parser import ByteParser, ByteParserException
 from ._tools import Tool
+from ._utils import safe_utf8_decode
 from .trace import OutputAttr
 
 if TYPE_CHECKING:
@@ -33,8 +36,22 @@ if TYPE_CHECKING:
 # to support the embedding of guidance functions inside Python f-strings we use tags with these delimiters
 tag_start = "{{G|"  # start of a call tag
 tag_end = "|G}}"  # end of a call tag
-_tag_pool: dict[str, Union["Function", "GrammarNode"]] = {}  # the Functions or GrammarNodes associated with the tags
+# Tags only need to resolve while the underlying Function/GrammarNode is still
+# alive. A weak mapping means entries are reclaimed automatically with their
+# objects instead of accumulating for the lifetime of the process, and prevents
+# a recycled `id()` from resolving a stale tag belonging to a different request.
+_tag_pool: "WeakValueDictionary[str, Function | GrammarNode]" = WeakValueDictionary()
 _tag_pattern = re.compile(re.escape(tag_start) + r"([^\|]+)" + re.escape(tag_end))  # the pattern for matching call tags
+
+# Inline f-string tags (e.g. f"{gen(...)}") hold no other strong reference to the
+# node, so a purely weak pool would drop them before the tag is ever parsed. A small
+# FIFO anchor keeps the most recently tagged objects alive long enough for their
+# (synchronous) tag to be consumed, while bounding memory and ensuring old entries
+# are evicted instead of surviving across requests. The anchor key is the object id;
+# by the time an entry is evicted and its id could be reused, its tag string is no
+# longer referenced by any live f-string.
+_TAG_ANCHOR_SIZE = 1024
+_tag_anchor: "OrderedDict[str, Function | GrammarNode]" = OrderedDict()
 
 
 def _parse_tags(s: str) -> Union["GrammarNode", "Function"]:
@@ -58,6 +75,16 @@ class Tagged:
         str_id = str(id(self))
         if str_id not in _tag_pool:
             _tag_pool[str_id] = self
+            # Keep recently tagged objects alive long enough for an inline f-string
+            # tag to be synchronously parsed, but bound the anchor so entries cannot
+            # accumulate across requests.
+            _tag_anchor[str_id] = self
+            _tag_anchor.move_to_end(str_id)
+            while len(_tag_anchor) > _TAG_ANCHOR_SIZE:
+                old_id, _ = _tag_anchor.popitem(last=False)
+                # Drop the matching weak pool entry so a recycled id cannot resolve
+                # a tag that belonged to an evicted, unrelated object.
+                _tag_pool.pop(old_id, None)
 
         # return a string representation of this call so it can be combined with other strings/calls
         return tag_start + str_id + tag_end
@@ -306,7 +333,7 @@ class GrammarNode(Tagged, ASTNode):
 
     def forced_prefix(self) -> str:
         parser = ByteParser(self.ll_grammar())
-        return parser.bytes.decode("utf-8", errors="ignore")
+        return safe_utf8_decode(parser.bytes)
 
     def ll_grammar(self, enforce_max_tokens: bool = True) -> str:
         lark_str = LarkSerializer(enforce_max_tokens=enforce_max_tokens).serialize(self.simplify())
@@ -568,6 +595,10 @@ class LLGJsonCompileOptions(TypedDict):
 class JsonNode(BaseSubgrammarNode):
     schema: dict[str, Any] | None = None
     llg_options: LLGJsonCompileOptions | None = None
+    # When set, the engine interpreter verifies the captured JSON against these
+    # required paths once generation completes, raising if a nested layer is missing.
+    required_capture: str | None = None
+    required_paths: tuple[str, ...] = ()
 
     def _run(self, interpreter: "Interpreter[S]", **kwargs) -> Iterator[OutputAttr]:
         return interpreter.json(self, **kwargs)

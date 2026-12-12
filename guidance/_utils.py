@@ -27,6 +27,36 @@ _DEFAULT_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB
 _DEFAULT_TIMEOUT = 120  # seconds
 
 
+def safe_utf8_decode(data: bytes) -> str:
+    """Decode UTF-8 without silently dropping a trailing partial character.
+
+    Token streams can end in the middle of a multi-byte sequence (common for CJK
+    text). Decoding such a buffer with ``errors="ignore"`` discards the leading
+    bytes of the unfinished character, shifting every subsequent character offset
+    and causing regex/stop-string matches to land a few characters off. This keeps
+    the incomplete trailing bytes buffered instead of dropping them, matching the
+    streaming decode behavior used elsewhere (``partial_decode``).
+    """
+    # A UTF-8 character is at most 4 bytes, so only the final 3 bytes can be partial.
+    split = len(data)
+    for back in range(1, min(4, len(data)) + 1):
+        lead = data[-back]
+        # Leading byte of a multi-byte sequence: 11xxxxxx
+        if lead & 0xC0 == 0xC0:
+            expected_len = 0
+            if lead & 0xE0 == 0xC0:
+                expected_len = 2
+            elif lead & 0xF0 == 0xE0:
+                expected_len = 3
+            elif lead & 0xF8 == 0xF0:
+                expected_len = 4
+            if back < expected_len:
+                split = len(data) - back
+            break
+        # Continuation byte (10xxxxxx) outside a sequence: keep scanning backwards
+    return data[:split].decode("utf-8", errors="ignore")
+
+
 def bytes_from(
     src: str | pathlib.Path | bytes,
     allow_local: bool,

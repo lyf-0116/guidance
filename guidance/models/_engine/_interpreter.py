@@ -6,11 +6,31 @@ from typing import Iterator
 
 from ..._ast import GrammarNode, ImageBlob, JoinNode, LiteralNode, RoleEnd, RoleStart, SpecialToken, ToolCallNode
 from ..._schema import GenTokenExtra, StepConfig, TokenUsage
-from ..._utils import to_utf8_or_bytes_string
+from ..._utils import safe_utf8_decode, to_utf8_or_bytes_string
 from ...trace import Backtrack, ImageOutput, OutputAttr, Token, TokenOutput
 from .._base import Interpreter
 from ._engine import Engine, Tokenizer
 from ._state import EngineState
+
+
+def _find_json_node(node: GrammarNode):
+    """Locate a JsonNode carrying required-field validation, if the rule wraps one."""
+    from ..._ast import JsonNode, RuleNode
+
+    seen: set[int] = set()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, JsonNode) and current.required_capture:
+            return current
+        if isinstance(current, RuleNode):
+            stack.append(current.value)
+        else:
+            stack.extend(current.children())
+    return None
 
 
 class EngineInterpreter(Interpreter[EngineState]):
@@ -87,7 +107,7 @@ class EngineInterpreter(Interpreter[EngineState]):
             # Check if this is an injection backtrack (should happen before adding text)
             if chunk.injection_backtrack and chunk.backtrack:
                 # Remove backtracked text from the prompt BEFORE adding new text
-                backtrack_text = chunk.backtrack_bytes.decode("utf-8", errors="ignore")
+                backtrack_text = safe_utf8_decode(chunk.backtrack_bytes)
                 if self.state.prompt.endswith(backtrack_text):
                     self.state.prompt = self.state.prompt[: -len(backtrack_text)]
                 yield Backtrack(
@@ -150,6 +170,41 @@ class EngineInterpreter(Interpreter[EngineState]):
 
         if delayed_bytes:
             raise RuntimeError("Shouldn't have any delayed bytes left...")
+
+        json_node = _find_json_node(node)
+        if json_node is not None:
+            self._validate_required_fields(json_node)
+
+    def _validate_required_fields(self, json_node) -> None:
+        """Fail loudly when a required nested layer was not generated.
+
+        Grammar constraints normally enforce required fields, but an early EOS or
+        backend that ends generation can leave an empty/incomplete nested object.
+        Reporting the missing path here prevents downstream consumers from treating
+        the empty object as a valid extraction result.
+        """
+        from json import loads as json_loads
+
+        from ...library._json import MissingRequiredFieldError, find_missing_required_paths
+
+        capture_name = json_node.required_capture
+        if capture_name not in self.state.captures:
+            return
+        raw = self.state.captures[capture_name]
+        raw_value = raw["value"] if isinstance(raw, dict) else raw
+        if not isinstance(raw_value, str):
+            return
+        try:
+            instance = json_loads(raw_value)
+        except (ValueError, TypeError) as exc:
+            raise MissingRequiredFieldError(
+                f"Generated value for {capture_name!r} is not valid JSON: {raw_value!r}"
+            ) from exc
+        missing = find_missing_required_paths(instance, json_node.required_paths)
+        if missing:
+            raise MissingRequiredFieldError(
+                "Generated JSON is missing required field(s): " + ", ".join(missing)
+            )
 
     def tool_call(self, node: ToolCallNode, **kwargs) -> Iterator[OutputAttr]:
         raise NotImplementedError("Tool calling is (temporarily) not supported with local models.")
