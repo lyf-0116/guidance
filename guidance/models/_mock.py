@@ -1,4 +1,5 @@
 import logging
+from functools import partial
 from typing import Sequence
 
 import numpy as np
@@ -9,6 +10,30 @@ from ._engine import Engine, EngineInterpreter, LogitsOutput, Tokenizer
 from ._engine._tokenizer import TokenizerWrappable
 
 logger = logging.getLogger(__name__)
+
+
+def _mock_encode(byte_string: bytes, byte_trie: "ByteTrie") -> list[int]:
+    """Simple greedy tokenization used by :class:`MockTokenizer`."""
+    pos = 0
+    tokens = []
+    while pos < len(byte_string):
+        current_node = byte_trie
+        last_match = None
+        match_pos = pos
+
+        while match_pos < len(byte_string) and current_node.has_child(byte_string[match_pos : match_pos + 1]):
+            current_node = current_node.child(byte_string[match_pos : match_pos + 1])
+            if current_node.value >= 0:
+                last_match = (current_node.value, match_pos + 1)
+            match_pos += 1
+
+        if last_match is not None:
+            tokens.append(last_match[0])
+            pos = last_match[1]
+        else:
+            raise ValueError(f"Could not find a match for byte {byte_string[pos]} at position {pos}")
+
+    return tokens
 
 
 class MockTokenizer(Tokenizer):
@@ -22,7 +47,10 @@ class MockTokenizer(Tokenizer):
             tokens=tokens,
             special_token_ids=[0],
             # ENCODE MUST BE OVERRIDDEN
-            encode_callable=self.encode,
+            # Hold the trie directly instead of the bound ``encode`` method.  The
+            # latter would keep this tokenizer alive through the llguidance
+            # wrapper and its native tokenizer, forming a reference cycle.
+            encode_callable=partial(_mock_encode, byte_trie=self.byte_trie),
         ).as_ll_tokenizer()
 
         super().__init__(
@@ -37,26 +65,7 @@ class MockTokenizer(Tokenizer):
         """
         if not parse_special:
             raise ValueError("parse_special=False is not supported in MockTokenizer")
-        pos = 0
-        tokens = []
-        while pos < len(byte_string):
-            current_node = self.byte_trie
-            last_match = None
-            match_pos = pos
-
-            while match_pos < len(byte_string) and current_node.has_child(byte_string[match_pos : match_pos + 1]):
-                current_node = current_node.child(byte_string[match_pos : match_pos + 1])
-                if current_node.value >= 0:
-                    last_match = (current_node.value, match_pos + 1)
-                match_pos += 1
-
-            if last_match is not None:
-                tokens.append(last_match[0])
-                pos = last_match[1]
-            else:
-                raise ValueError(f"Could not find a match for byte {byte_string[pos]} at position {pos}")
-
-        return tokens
+        return _mock_encode(byte_string, self.byte_trie)
 
     def recode(self, tokens: Sequence[int]) -> list[int]:
         # Make a no-op for now
@@ -90,6 +99,14 @@ class MockEngine(Engine):
 
         # seed the random number generator
         self._rand_generator = np.random.default_rng(seed=42)
+
+    def __call__(self, *args, **kwargs):
+        # The mock is a deterministic test double.  A fresh generation must start
+        # from the same RNG stream even when one MockEngine is reused for several
+        # runs in the same process; otherwise temperature=0 first tokens and
+        # candidate scales drift between repeated script executions.
+        self._rand_generator = np.random.default_rng(seed=42)
+        return super().__call__(*args, **kwargs)
 
     def get_next_token_with_top_k(
         self,

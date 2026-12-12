@@ -1,5 +1,6 @@
 import os
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Generator
 
@@ -45,6 +46,8 @@ class TokenParser:
         self._generator = self._parse()
         self._done = False
         self._has_pending_stop = False
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _shutdown_threadpool, self._threadpool)
 
     def is_accepting(self) -> bool:
         return self.ll_interpreter.is_accepting()
@@ -184,6 +187,25 @@ class TokenParser:
             # Will raise if there is some "bad" stop reason (like hit token limit) OR we're NOT stopped.
             # TODO: raise specific exceptions for reasons such as MaxTokensTotal
             raise TokenParserException(f"Unexpected stop reason: {stop_reason}")
+        self.close()
+
+    def close(self) -> None:
+        """Release the single-thread mask computation pool.
+
+        Each parser owns a pool.  Engine generation reaches ``cleanup`` on the
+        normal completion path; explicit injection-stop handling also closes it.
+        The weakref finalizer is a backstop for parsers that are never driven to
+        completion or are abandoned after an error.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._finalizer.detach()
+        _shutdown_threadpool(self._threadpool)
+
+
+def _shutdown_threadpool(threadpool: ThreadPoolExecutor) -> None:
+    threadpool.shutdown(wait=False, cancel_futures=True)
 
 
 class ByteParserException(Exception):

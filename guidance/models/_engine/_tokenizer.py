@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, Callable, Sequence
@@ -97,3 +98,14 @@ class Tokenizer:
         # It may need to be overridden in particular cases because
         # we are dealing with LLM ecosystems in the real world
         return self.encode(self.decode(tokens))
+
+
+LLG_SPECIAL_TOKEN_PAT = re.compile(rb"\xff\[([0-9]+)\]")
+
+
+def recode_special_tokens(tokenizer: "Tokenizer", data: bytes) -> bytes:
+    """Recode byte strings with llguidance special-token placeholders."""
+    return LLG_SPECIAL_TOKEN_PAT.sub(
+        lambda match: tokenizer.decode([int(match.group(1).decode("utf-8"))]),
+        data,
+    )

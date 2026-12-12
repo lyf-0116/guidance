@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import codecs
 import functools
 import http
 import inspect
@@ -21,6 +22,24 @@ if TYPE_CHECKING:
     from ._schema import SamplingParams
 
 logger = logging.getLogger(__name__)
+
+
+class Utf8StreamDecoder:
+    """Incrementally decode UTF-8 bytes that may be split across stream chunks.
+
+    The decoder retains an incomplete leading/trailing code unit until the next
+    chunk supplies the remaining bytes.  Feed every emitted byte chunk in order
+    and call :meth:`finish` after the stream ends.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+
+    def decode(self, data: bytes) -> str:
+        return self._decoder.decode(data, final=False)
+
+    def finish(self) -> str:
+        return self._decoder.decode(b"", final=True)
 
 
 _DEFAULT_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB

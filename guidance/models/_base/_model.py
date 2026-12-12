@@ -357,6 +357,7 @@ class ModelStream:
             model = self.model + ""
         else:
             model = self.model + self.grammar
+        return model
 
     def __iter__(self) -> Iterator[Model]:
         """Starts a thread to execute the model and grammar, yielding events as they occur."""
@@ -369,7 +370,12 @@ class ModelStream:
         def target(ctx):
             _event_queues.set(ctx[_event_queues])
             try:
-                self._inner_run(self.model)
+                final_model = self._inner_run(self.model)
+                # Output attributes are emitted before the interpreter adds the
+                # completed TokenUsage.  Publish one terminal snapshot so stream
+                # consumers can read the final text and accounting from the last
+                # yielded Model event.
+                events.put(final_model)
                 events.put(None)  # mark that we are done
             except BaseException as ex:  # noqa: BLE001
                 events.put(ex)

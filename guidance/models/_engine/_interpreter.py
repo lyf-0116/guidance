@@ -1,4 +1,3 @@
-import re
 from base64 import b64decode, b64encode
 from copy import deepcopy
 from io import BytesIO
@@ -6,11 +5,12 @@ from typing import Iterator
 
 from ..._ast import GrammarNode, ImageBlob, JoinNode, LiteralNode, RoleEnd, RoleStart, SpecialToken, ToolCallNode
 from ..._schema import GenTokenExtra, StepConfig, TokenUsage
-from ..._utils import to_utf8_or_bytes_string
+from ..._utils import Utf8StreamDecoder, to_utf8_or_bytes_string
 from ...trace import Backtrack, ImageOutput, OutputAttr, Token, TokenOutput
 from .._base import Interpreter
 from ._engine import Engine, Tokenizer
 from ._state import EngineState
+from ._tokenizer import recode_special_tokens
 
 
 class EngineInterpreter(Interpreter[EngineState]):
@@ -71,7 +71,10 @@ class EngineInterpreter(Interpreter[EngineState]):
             step_config=self.step_config,
         )
 
-        delayed_bytes = b""
+        initial_prompt = self.state.prompt
+        generated_bytes = bytearray()
+        utf8_decoder = Utf8StreamDecoder()
+        token_text_decoder = Utf8StreamDecoder()
         while True:
             try:
                 chunk = next(engine_gen)
@@ -82,22 +85,32 @@ class EngineInterpreter(Interpreter[EngineState]):
                 break
 
             new_bytes = recode_special_tokens(self.engine.tokenizer, chunk.new_bytes)
-            new_text, delayed_bytes = partial_decode(delayed_bytes + new_bytes)
 
             # Check if this is an injection backtrack (should happen before adding text)
             if chunk.injection_backtrack and chunk.backtrack:
-                # Remove backtracked text from the prompt BEFORE adding new text
-                backtrack_text = chunk.backtrack_bytes.decode("utf-8", errors="ignore")
-                if self.state.prompt.endswith(backtrack_text):
-                    self.state.prompt = self.state.prompt[: -len(backtrack_text)]
+                rollback_bytes = chunk.backtrack_bytes
+                if generated_bytes.endswith(rollback_bytes):
+                    del generated_bytes[-len(rollback_bytes) :]
+                generated_bytes.extend(new_bytes)
+
+                # A suffix rollback can cut a multibyte sequence and leave the
+                # incremental decoder with stale partial bytes.  Rebuild the generated
+                # suffix from the byte ledger and reset both text decoders before the
+                # replacement/injection tokens are emitted.
+                utf8_decoder = Utf8StreamDecoder()
+                token_text_decoder = Utf8StreamDecoder()
+                generated_text = bytes(generated_bytes).decode("utf-8")
+                self.state.prompt = initial_prompt + generated_text
+                utf8_decoder.decode(bytes(generated_bytes))
+
                 yield Backtrack(
                     n_tokens=chunk.backtrack,
                     bytes=b64encode(chunk.backtrack_bytes),
                 )
-                # Now add new text after backtrack
-                self.state.prompt += new_text
             else:
                 # Normal flow: add text first, then backtrack
+                new_text = utf8_decoder.decode(new_bytes)
+                generated_bytes.extend(new_bytes)
                 self.state.prompt += new_text
 
                 if chunk.backtrack:
@@ -120,7 +133,11 @@ class EngineInterpreter(Interpreter[EngineState]):
                 else:
                     top_k = None
 
-                token_value = to_utf8_or_bytes_string(token.bytes)
+                # Token boundaries need not coincide with UTF-8 code points.  Feed
+                # token bytes in stream order so split Chinese/emoji sequences are
+                # reassembled before exposing the textual token value.  The exact
+                # bytes remain available in ``token.token.bytes``.
+                token_value = token_text_decoder.decode(token.bytes)
                 yield TokenOutput(
                     value=token_value,
                     token=Token(token=token_value, bytes=b64encode(token.bytes), prob=token.prob),
@@ -148,8 +165,12 @@ class EngineInterpreter(Interpreter[EngineState]):
                     assert isinstance(log_probs, float)
                     yield self.state.apply_capture(name, values.decode("utf-8"), log_prob=log_probs, is_append=False)
 
-        if delayed_bytes:
-            raise RuntimeError("Shouldn't have any delayed bytes left...")
+        trailing_text = utf8_decoder.finish()
+        if trailing_text:
+            # Valid UTF-8 streams should end on a code-point boundary.  Keep the
+            # state consistent if a decoder implementation emits a final segment.
+            self.state.prompt += trailing_text
+        token_text_decoder.finish()
 
     def tool_call(self, node: ToolCallNode, **kwargs) -> Iterator[OutputAttr]:
         raise NotImplementedError("Tool calling is (temporarily) not supported with local models.")
@@ -201,14 +222,6 @@ def partial_decode(data: bytes) -> tuple[str, bytes]:
         valid_part = data[: e.start].decode("utf-8")
         delayed_part = data[e.start :]
     return (valid_part, delayed_part)
-
-
-LLG_SPECIAL_TOKEN_PAT = re.compile(rb"\xff\[([0-9]+)\]")
-
-
-def recode_special_tokens(tokenizer: Tokenizer, data: bytes) -> bytes:
-    """Recode a byte string with special tokens in llguidance format to their actual byte representation."""
-    return LLG_SPECIAL_TOKEN_PAT.sub(lambda m: tokenizer.decode([int(m.group(1).decode("utf-8"))]), data)
 
 
 def text_to_grammar(tokenizer: Tokenizer, text: str) -> GrammarNode:

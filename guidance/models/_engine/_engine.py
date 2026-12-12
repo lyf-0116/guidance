@@ -22,7 +22,7 @@ from ..._schema import (
 )
 from ..._utils import apply_min_p_filter, apply_repetition_penalty, apply_top_k_and_top_p_filter, log_init, softmax
 from ._state import EngineState
-from ._tokenizer import Tokenizer
+from ._tokenizer import Tokenizer, recode_special_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +228,9 @@ class Engine(ABC):
 
             ff_probs: NDArray | None = None
             if logits is not None and self._enable_token_probabilities:
+                current_temperature = (
+                    ll_response.temperature if ll_response.temperature is not None else last_temperature
+                )
                 # Exclude the "next token" logits
                 # Note: may not have logits for all ff tokens if some prefix of them hit cache
                 # Note: may have some extra here if something caused us to miss cache
@@ -242,7 +245,7 @@ class Engine(ABC):
                             apply_temp_and_sampling_params(
                                 ff_logits[i, :],
                                 tokens[: len(tokens) - ff_logits.shape[0] + i],
-                                last_temperature,
+                                current_temperature,
                                 sampling_params,
                             )
                         )
@@ -306,6 +309,7 @@ class Engine(ABC):
             boundary_hit = False
             boundary_type = None  # Track whether it's "every_k" or "stop_string"
             matched_stop_string = None
+            matched_stop_bytes = b""
             if new_token_ids_this_iter:
                 if step_every_k is not None and step_every_k > 0:
                     if len(step_tokens_buffer) >= step_every_k:
@@ -313,14 +317,17 @@ class Engine(ABC):
                         boundary_type = "every_k"
                 if step_stop_strings and not boundary_hit:
                     # Check if the accumulated text ends with any stop string
-                    accumulated_text = bytes(all_text_bytes).decode("utf-8", errors="ignore")
+                    accumulated_bytes = bytes(all_text_bytes)
                     for stop_string in step_stop_strings:
-                        if accumulated_text.endswith(stop_string):
+                        stop_string_bytes = stop_string.encode("utf-8")
+                        if accumulated_bytes.endswith(stop_string_bytes):
                             boundary_hit = True
                             boundary_type = "stop_string"
                             matched_stop_string = stop_string
+                            matched_stop_bytes = stop_string_bytes
                             break
 
+            injection_parser_stopped = False
             if boundary_hit and step_callback is not None:
                 ctx: StepContext = {
                     "last_step_text": self.tokenizer.decode(step_tokens_buffer).decode("utf-8", errors="ignore"),
@@ -339,141 +346,118 @@ class Engine(ABC):
                     elif "injected_text" in feedback and feedback["injected_text"]:
                         inj_bytes = feedback["injected_text"].encode("utf-8")
                     if inj_bytes:
-                        # Only rollback for stop_string case
-                        backtrack_token_ids = []
-                        if boundary_type == "stop_string" and matched_stop_string:
-                            # Calculate how many tokens to backtrack based on the matched stop string
-                            # We need to find which recent tokens form the stop string
-                            stop_string_bytes = matched_stop_string.encode("utf-8")
+                        injection_rollback_bytes = b""
 
-                            # Search backwards through recent tokens to find which ones form the stop string
-                            accumulated_bytes = b""
+                        # The stop phrase is a suffix of the bytes already accepted by
+                        # the parser.  Recover the exact token suffix that contributes
+                        # to it; do not cap the search at a fixed token count because a
+                        # long Chinese/emoji phrase can span many byte tokens.
+                        if boundary_type == "stop_string" and matched_stop_string:
+                            removed_token_ids: list[int] = []
+                            accumulated_suffix = b""
                             for i in range(len(all_generated_tokens) - 1, -1, -1):
                                 token_id = all_generated_tokens[i]
                                 token_bytes = self.tokenizer.decode([token_id])
-                                accumulated_bytes = token_bytes + accumulated_bytes
-                                backtrack_token_ids.insert(0, token_id)
+                                accumulated_suffix = token_bytes + accumulated_suffix
+                                removed_token_ids.insert(0, token_id)
 
-                                # Check if we've accumulated enough to match the stop string
-                                accumulated_text = accumulated_bytes.decode("utf-8", errors="ignore")
-                                if stop_string_bytes.decode("utf-8", errors="ignore") in accumulated_text:
-                                    # We've found all tokens that contribute to the stop string
+                                if accumulated_suffix.endswith(matched_stop_bytes):
                                     break
+                            else:
+                                removed_token_ids = []
 
-                                # Safety: don't go back more than 20 tokens
-                                if len(backtrack_token_ids) >= 20:
-                                    break
+                            if removed_token_ids:
+                                removed_bytes = self.tokenizer.decode(removed_token_ids)
+                                # ``new_token_ids_this_iter`` is the tail of
+                                # ``all_generated_tokens``.  Its suffix gives the part
+                                # of the phrase emitted in this response.
+                                current_removed_count = min(len(removed_token_ids), len(new_token_ids_this_iter))
+                                previous_removed_count = len(removed_token_ids) - current_removed_count
 
-                            backtrack_bytes_to_remove = (
-                                self.tokenizer.decode(backtrack_token_ids) if backtrack_token_ids else b""
-                            )
-
-                            # Remove the tokens from model context
-                            if len(tokens) >= len(backtrack_token_ids):
-                                tokens = tokens[: -len(backtrack_token_ids)]
-
-                            # Determine which backtrack tokens are in the current response vs previous
-                            # Tokens in current response are in new_bytes_acc and gen_tokens
-                            current_response_token_count = 0
-                            temp_bytes = bytes(new_bytes_acc)
-                            for i in range(len(backtrack_token_ids) - 1, -1, -1):
-                                token_bytes = self.tokenizer.decode([backtrack_token_ids[i]])
-                                if temp_bytes.endswith(token_bytes):
-                                    current_response_token_count += 1
-                                    temp_bytes = temp_bytes[: -len(token_bytes)]
+                                if len(tokens) >= len(removed_token_ids):
+                                    del tokens[-len(removed_token_ids) :]
                                 else:
-                                    break
+                                    tokens.clear()
 
-                            previous_response_token_count = len(backtrack_token_ids) - current_response_token_count
+                                if current_removed_count:
+                                    current_removed_ids = removed_token_ids[-current_removed_count:]
+                                    if len(gen_tokens) >= current_removed_count:
+                                        del gen_tokens[-current_removed_count:]
+                                    for token_id in reversed(current_removed_ids):
+                                        token_bytes = self.tokenizer.decode([token_id])
+                                        if new_bytes_acc.endswith(token_bytes):
+                                            del new_bytes_acc[-len(token_bytes) :]
 
-                            # Remove tokens from current response
-                            if current_response_token_count > 0:
-                                # Remove from new_bytes_acc
-                                for i in range(
-                                    len(backtrack_token_ids) - 1,
-                                    len(backtrack_token_ids) - 1 - current_response_token_count,
-                                    -1,
-                                ):
-                                    token_bytes = self.tokenizer.decode([backtrack_token_ids[i]])
-                                    if new_bytes_acc.endswith(token_bytes):
-                                        new_bytes_acc = new_bytes_acc[: -len(token_bytes)]
-                                # Remove from gen_tokens
-                                if len(gen_tokens) >= current_response_token_count:
-                                    gen_tokens = gen_tokens[:-current_response_token_count]
+                                if len(step_tokens_buffer) >= len(removed_token_ids):
+                                    del step_tokens_buffer[-len(removed_token_ids) :]
+                                else:
+                                    step_tokens_buffer.clear()
 
-                            # Backtrack bytes are only from previous responses
-                            backtrack_bytes_from_previous = (
-                                self.tokenizer.decode(backtrack_token_ids[:previous_response_token_count])
-                                if previous_response_token_count > 0
-                                else b""
-                            )
+                                if len(all_generated_tokens) >= len(removed_token_ids):
+                                    del all_generated_tokens[-len(removed_token_ids) :]
+                                else:
+                                    all_generated_tokens.clear()
 
-                            # Remove from tracking buffers (for future context)
-                            if len(step_tokens_buffer) >= len(backtrack_token_ids):
-                                step_tokens_buffer = step_tokens_buffer[: -len(backtrack_token_ids)]
-                            if len(all_generated_tokens) >= len(backtrack_token_ids):
-                                all_generated_tokens = all_generated_tokens[: -len(backtrack_token_ids)]
-                            if backtrack_bytes_to_remove and all_text_bytes.endswith(backtrack_bytes_to_remove):
-                                all_text_bytes = all_text_bytes[: -len(backtrack_bytes_to_remove)]
+                                if all_text_bytes.endswith(removed_bytes):
+                                    del all_text_bytes[-len(removed_bytes) :]
 
-                            # Add injection backtrack to any existing parser backtrack
-                            # For injection: only backtrack what's in previous responses
-                            backtracked_bytes = backtrack_bytes_from_previous + backtracked_bytes
-                            backtrack = previous_response_token_count + backtrack
-                            backtracked_bytes = backtrack_bytes_from_previous + backtracked_bytes
-                            backtrack = previous_response_token_count + backtrack
+                                if previous_removed_count:
+                                    injection_rollback_bytes = self.tokenizer.decode(
+                                        removed_token_ids[:previous_removed_count]
+                                    )
 
-                            # Set flag to indicate this is an injection backtrack
-                            has_injection_backtrack = True
+                                # Combine with any parser backtrack from the normal advance.
+                                backtrack += previous_removed_count
+                                backtracked_bytes = injection_rollback_bytes + backtracked_bytes
+                                has_injection_backtrack = bool(backtrack)
 
-                        # Inject tokens (applies to both every_k and stop_string cases)
-                        inj_token_ids = self.tokenizer.encode(inj_bytes)
+                        # Feed the complete injection through the parser once.
+                        # ``commit_token`` returns the committed token as the first
+                        # item of ``ff_tokens2``; extending context/tracking with that
+                        # list follows the main generation loop and avoids appending
+                        # the injected token twice.
+                        inj_token_ids = list(self.tokenizer.encode(inj_bytes))
+                        injection_new_bytes = bytearray()
                         for inj_token_id in inj_token_ids:
                             backtrack2, ff_tokens2, mask_fut2 = parser.advance(token_id=inj_token_id)
                             if backtrack2:
-                                tokens[:] = tokens[:-backtrack2]
-                            # Add the injected token to the model's context
-                            tokens.append(inj_token_id)
+                                if len(tokens) >= backtrack2:
+                                    del tokens[-backtrack2:]
+                                else:
+                                    tokens.clear()
                             tokens += ff_tokens2
                             mask2, ll_response2, _ = mask_fut2.result()
                             legacy2 = ll_response2.progress.to_engine_call_response()
-                            # DON'T add injected tokens to current response - they'll appear in next iteration
                             for k, v in legacy2.capture_groups.items():
                                 captures_acc[k] = v
                             for k, v in legacy2.capture_group_log_probs.items():
                                 cap_log_probs_acc[k] = v
 
                             usage.ff_tokens += len(ff_tokens2)
-                            step_tokens_buffer.append(inj_token_id)
                             step_tokens_buffer.extend(ff_tokens2)
-                            all_generated_tokens.append(inj_token_id)
                             all_generated_tokens.extend(ff_tokens2)
                             all_text_bytes += legacy2.new_bytes
-
-                        # Add injected tokens to the CURRENT response
-                        inj_bytes_acc = bytearray()
-                        for inj_token_id in inj_token_ids:
-                            gen_tokens.append(
-                                GenTokenExtra(
-                                    token_id=inj_token_id,
-                                    bytes=self.tokenizer.decode([inj_token_id]),
-                                    prob=float("nan"),
-                                    latency_ms=0.0,
-                                    is_generated=False,
-                                    is_force_forwarded=True,
-                                    is_input=False,
-                                    is_backtracked=False,
-                                    is_masked=False,
-                                    top_k=[],
+                            injection_new_bytes += legacy2.new_bytes
+                            for forwarded_token_id in ff_tokens2:
+                                gen_tokens.append(
+                                    GenTokenExtra(
+                                        token_id=forwarded_token_id,
+                                        bytes=self.tokenizer.decode([forwarded_token_id]),
+                                        prob=float("nan"),
+                                        latency_ms=0.0,
+                                        is_generated=False,
+                                        is_force_forwarded=True,
+                                        is_input=False,
+                                        is_backtracked=False,
+                                        is_masked=False,
+                                        top_k=[],
+                                    )
                                 )
-                            )
-                            inj_bytes_acc += self.tokenizer.decode([inj_token_id])
+                            if ll_response2.stop:
+                                injection_parser_stopped = True
+                                break
 
-                        new_bytes_acc += inj_bytes_acc
-
-                        # Set flag to indicate this is an injection backtrack
-                        if boundary_type == "stop_string" and matched_stop_string:
-                            has_injection_backtrack = True
+                        new_bytes_acc += injection_new_bytes
 
                 step_tokens_buffer = []
 
@@ -494,6 +478,10 @@ class Engine(ABC):
                 # May raise an exception if the parser is in an bad state!
                 parser.cleanup()
                 # Ensure we break AFTER yielding the final response
+                break
+
+            if injection_parser_stopped:
+                parser.close()
                 break
 
             # Help the type checker: assert that everything we need to get the next token is not None
@@ -681,8 +669,11 @@ class Engine(ABC):
         state.prompt = rendered_prompt
 
         for nxt in self(state, grammar):
-            nxt_tokens = [x.token_id for x in nxt.tokens]
-            nxt_bytes = self.tokenizer.decode(nxt_tokens)
+            # ``EngineResponse.new_bytes`` is the parser-accepted byte delta after
+            # rollback/injection accounting.  Decoding token metadata here can split
+            # or re-segment multibyte characters at stream boundaries; use the
+            # authoritative bytes and only translate llguidance special placeholders.
+            nxt_bytes = recode_special_tokens(self.tokenizer, nxt.new_bytes)
             nxt_captures = {}
             for k, v in nxt.capture_groups.items():
                 nxt_captures[k] = v.decode("utf-8")
